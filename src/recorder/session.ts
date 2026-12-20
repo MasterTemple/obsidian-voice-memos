@@ -61,8 +61,11 @@ export class RecordingSession {
 			throw new Error("Audio recording isn't supported on this device");
 		}
 
+		// Keep the browser's default voice processing. On iOS, turning off
+		// echoCancellation bypasses the system's voice-processing unit, and
+		// with it the automatic gain, which makes recordings very quiet.
 		const stream = await navigator.mediaDevices.getUserMedia({
-			audio: { channelCount: 1, echoCancellation: false, noiseSuppression: true, autoGainControl: true },
+			audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
 		}).catch(() => navigator.mediaDevices.getUserMedia({ audio: true }));
 
 		try {
