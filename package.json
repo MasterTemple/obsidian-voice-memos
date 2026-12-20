@@ -1,7 +1,7 @@
 {
 	"name": "obsidian-voice-memos",
-	"version": "1.0.3",
-	"description": "Record Voice Memos on mobile with visual indicator and follow-up actions",
+	"version": "1.1.0",
+	"description": "Record voice memos with a live recorder, crash recovery and follow-up actions. Built for iPhone.",
 	"main": "main.js",
 	"type": "module",
 	"scripts": {

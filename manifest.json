@@ -1,9 +1,9 @@
 {
 	"id": "obsidian-voice-memos",
 	"name": "Voice Memos",
-	"version": "1.0.3",
-	"minAppVersion": "0.15.0",
-	"description": "Record Voice Memos on mobile with visual indicator and follow-up actions",
+	"version": "1.1.0",
+	"minAppVersion": "1.6.6",
+	"description": "Record voice memos with a live recorder, crash recovery and follow-up actions. Built for iPhone.",
 	"author": "MasterTemple",
 	"authorUrl": "https://github.com/MasterTemple",
 	"isDesktopOnly": false

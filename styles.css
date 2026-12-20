@@ -1,49 +1,280 @@
-.voice-memo-overlay {
+/* ── Floating recorder ─────────────────────────────────────── */
+
+.vm-recorder {
+	--vm-accent: var(--color-red);
+	--vm-btn: 40px;
+
+	box-sizing: border-box;
 	position: fixed;
-	z-index: 10000;
+	z-index: var(--layer-notice, 50);
+	right: 20px;
+	bottom: calc(var(--status-bar-height, 24px) + 16px);
+	display: flex;
+	align-items: center;
+	gap: 12px;
+	padding: 8px 8px 8px 16px;
+	min-width: 300px;
 	background: var(--background-primary);
 	border: 1px solid var(--background-modifier-border);
-	border-radius: 8px;
-	padding: 10px;
+	border-radius: 999px;
+	box-shadow: var(--shadow-l);
+	user-select: none;
+	-webkit-user-select: none;
+	animation: vm-enter 180ms ease-out;
+}
+
+.vm-recorder.is-leaving {
+	animation: vm-leave 180ms ease-in forwards;
+}
+
+.vm-status {
 	display: flex;
-	gap: 8px;
 	align-items: center;
+	gap: 10px;
+	cursor: pointer;
 }
 
-@media (min-width: 601px) {
-	.voice-memo-overlay {
-		bottom: 20px;
-		right: 20px;
-	}
+.vm-dot {
+	flex: none;
+	width: 10px;
+	height: 10px;
+	border-radius: 50%;
+	background: var(--vm-accent);
+	animation: vm-pulse 1.4s ease-in-out infinite;
 }
 
-.recording-indicator {
-	color: red;
-	font-weight: bold;
-}
-
-.modal-button-row {
+.vm-text {
 	display: flex;
-	flex-direction: row;
-	justify-self: center;
-	gap: 1em;
+	flex-direction: column;
+	line-height: 1.15;
 }
 
-/* Mobile */
-@media (max-width: 600px) {
-	.voice-memo-overlay {
-		top: 8%;
-		left: 50%;
-		transform: translateX(-50%);
-	}
+.vm-time {
+	font-family: var(--font-monospace);
+	font-variant-numeric: tabular-nums;
+	font-size: var(--font-ui-medium);
+	font-weight: var(--font-semibold);
+	color: var(--text-normal);
+}
 
-	.recording-stop {
-		border-radius: 4px;
-	}
+.vm-label {
+	font-size: var(--font-ui-smaller);
+	color: var(--text-muted);
+	white-space: nowrap;
+}
 
-	.modal-button-row {
-		button {
-			border-radius: 4px;
-		}
+.vm-meter {
+	flex: 1 1 120px;
+	min-width: 48px;
+	height: 28px;
+}
+
+.vm-actions {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+}
+
+.vm-recorder .vm-btn {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	width: var(--vm-btn);
+	height: var(--vm-btn);
+	padding: 0;
+	border-radius: 50%;
+	box-shadow: none;
+	cursor: pointer;
+	transition: transform 80ms ease, background-color 120ms ease;
+	-webkit-tap-highlight-color: transparent;
+}
+
+.vm-recorder .vm-btn:active:not(:disabled) {
+	transform: scale(0.92);
+}
+
+.vm-recorder .vm-btn:disabled {
+	opacity: 0.4;
+	cursor: default;
+}
+
+.vm-recorder .vm-discard {
+	background: transparent;
+	color: var(--text-faint);
+}
+
+.vm-recorder .vm-pause {
+	background: var(--background-modifier-hover);
+	color: var(--text-normal);
+}
+
+.vm-recorder .vm-stop {
+	background: var(--vm-accent);
+	color: white;
+}
+
+.vm-recorder .vm-stop:hover:not(:disabled) {
+	filter: brightness(1.08);
+}
+
+.vm-stop-square {
+	width: 14px;
+	height: 14px;
+	border-radius: 3px;
+	background: currentColor;
+}
+
+/* States */
+
+.vm-recorder[data-state="paused"] .vm-dot,
+.vm-recorder[data-state="muted"] .vm-dot {
+	animation: none;
+	background: var(--text-faint);
+}
+
+.vm-recorder[data-state="paused"] .vm-time {
+	animation: vm-blink 1.2s steps(2, start) infinite;
+}
+
+.vm-recorder[data-state="muted"] .vm-label {
+	color: var(--text-warning);
+}
+
+.vm-recorder[data-state="stopping"] .vm-dot,
+.vm-recorder[data-state="stopped"] .vm-dot {
+	animation: none;
+	background: var(--interactive-accent);
+}
+
+.vm-recorder.is-confirming .vm-discard {
+	background: var(--background-modifier-error);
+	color: white;
+}
+
+.vm-recorder.is-confirming .vm-label {
+	color: var(--text-error);
+}
+
+/* Compact (tap the timer to toggle) */
+
+.vm-recorder.is-compact {
+	min-width: 0;
+}
+
+.vm-recorder.is-compact .vm-meter,
+.vm-recorder.is-compact .vm-label,
+.vm-recorder.is-compact .vm-discard {
+	display: none;
+}
+
+/* Phones and tablets: a wide pill pinned under the top safe area */
+
+.is-mobile .vm-recorder {
+	--vm-btn: 44px;
+	left: 50%;
+	right: auto;
+	top: calc(env(safe-area-inset-top, 0px) + 8px);
+	bottom: auto;
+	transform: translateX(-50%);
+	width: min(calc(100vw - 16px), 480px);
+	min-width: 0;
+	box-shadow: var(--shadow-l), 0 0 0 1px var(--background-modifier-border);
+}
+
+.is-mobile .vm-recorder.is-compact {
+	width: auto;
+}
+
+.is-mobile .vm-recorder {
+	animation-name: vm-enter-top;
+}
+
+.is-mobile .vm-recorder.is-leaving {
+	animation: vm-leave-top 180ms ease-in forwards;
+}
+
+/* Ribbon icon while recording */
+
+.side-dock-ribbon-action.vm-ribbon-recording,
+.vm-ribbon-recording {
+	color: var(--color-red);
+}
+
+/* ── Saved dialog ──────────────────────────────────────────── */
+
+.vm-result-info {
+	margin-bottom: 12px;
+}
+
+.vm-result-name {
+	font-weight: var(--font-semibold);
+	word-break: break-word;
+}
+
+.vm-result-meta {
+	font-size: var(--font-ui-small);
+	color: var(--text-muted);
+}
+
+.vm-result-audio {
+	width: 100%;
+	margin-bottom: 16px;
+}
+
+.vm-result-buttons {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 8px;
+}
+
+.vm-result-buttons button {
+	flex: 1 1 auto;
+	gap: 6px;
+}
+
+.is-phone .vm-result-buttons {
+	flex-direction: column;
+}
+
+.is-phone .vm-result-buttons button {
+	width: 100%;
+	min-height: 44px;
+}
+
+/* ── Animations ────────────────────────────────────────────── */
+
+@keyframes vm-pulse {
+	0%, 100% { opacity: 1; transform: scale(1); }
+	50% { opacity: 0.45; transform: scale(0.8); }
+}
+
+@keyframes vm-blink {
+	to { visibility: hidden; }
+}
+
+@keyframes vm-enter {
+	from { opacity: 0; transform: translateY(8px); }
+	to { opacity: 1; transform: translateY(0); }
+}
+
+@keyframes vm-leave {
+	to { opacity: 0; transform: translateY(8px); }
+}
+
+@keyframes vm-enter-top {
+	from { opacity: 0; transform: translate(-50%, -12px); }
+	to { opacity: 1; transform: translate(-50%, 0); }
+}
+
+@keyframes vm-leave-top {
+	to { opacity: 0; transform: translate(-50%, -12px); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.vm-recorder,
+	.vm-recorder.is-leaving,
+	.vm-dot,
+	.vm-time {
+		animation: none !important;
 	}
 }

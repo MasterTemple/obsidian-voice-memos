@@ -1,273 +1,264 @@
+import { Notice, Platform, Plugin, normalizePath } from "obsidian";
 import { DateTime } from "luxon";
-import { VoiceMemoResultModal } from './dialog';
-import { Plugin, Notice, TFile } from 'obsidian';
-import { VoiceMemoSettings, VoiceMemoSettingTab, DEFAULT_SETTINGS } from './settings';
-
+import { copyLink, currentInsertTarget, insertEmbed, openFile } from "./actions";
+import { findOrphanSessions, readSession, removeSession } from "./recorder/chunk-store";
+import { extensionForMimeType } from "./recorder/format";
+import { RecordingResult, RecordingSession } from "./recorder/session";
+import { DEFAULT_SETTINGS, VoiceMemoSettings, VoiceMemoSettingTab } from "./settings";
+import { RecorderOverlay } from "./ui/recorder-overlay";
+import { VoiceMemoResultModal } from "./ui/result-modal";
+import { formatDuration, saveAudio } from "./utils/paths";
 
 export default class VoiceMemoPlugin extends Plugin {
 	settings: VoiceMemoSettings;
-	recorder: MediaRecorder | null = null;
-	chunks: BlobPart[] = [];
-	startTime: number = 0;
-	// Tracks total ms spent paused
-	totalPausedTime: number = 0;
-	// Tracks when current pause started
-	pauseStartTime: number | null = null;
-	overlayEl: HTMLElement | null = null;
-	timerInterval: number | null = null;
+	private session: RecordingSession | null = null;
+	private overlay: RecorderOverlay | null = null;
+	private starting = false;
+	private ribbonEl: HTMLElement | null = null;
 
-	async onload() {
+	get recoveryDir(): string {
+		const dir = this.manifest.dir ?? `${this.app.vault.configDir}/plugins/${this.manifest.id}`;
+		return normalizePath(`${dir}/recovery`);
+	}
+
+	get isRecording(): boolean {
+		return this.session !== null;
+	}
+
+	async onload(): Promise<void> {
 		await this.loadSettings();
 
+		// Command IDs are stable; "start-voice-memo" predates the others.
 		this.addCommand({
 			id: "start-voice-memo",
-			name: "Start voice memo recording",
-			callback: () => this.startRecording(),
+			name: "Start recording",
+			icon: "mic",
+			callback: () => void this.startRecording(),
+		});
+		this.addCommand({
+			id: "toggle-voice-memo",
+			name: "Start or stop recording",
+			icon: "mic",
+			callback: () => void this.toggleRecording(),
+		});
+		this.addCommand({
+			id: "stop-voice-memo",
+			name: "Stop and save recording",
+			icon: "square",
+			checkCallback: (checking) => {
+				if (!this.session) return false;
+				if (!checking) void this.stopRecording();
+				return true;
+			},
+		});
+		this.addCommand({
+			id: "pause-voice-memo",
+			name: "Pause or resume recording",
+			icon: "pause",
+			checkCallback: (checking) => {
+				if (!this.session) return false;
+				if (!checking) this.session.togglePause();
+				return true;
+			},
+		});
+		this.addCommand({
+			id: "discard-voice-memo",
+			name: "Discard recording",
+			icon: "trash-2",
+			checkCallback: (checking) => {
+				if (!this.session) return false;
+				if (!checking) void this.discardRecording();
+				return true;
+			},
 		});
 
+		this.ribbonEl = this.addRibbonIcon("mic", "Record voice memo", () => void this.toggleRecording());
 		this.addSettingTab(new VoiceMemoSettingTab(this.app, this));
+
+		// When iOS locks the screen or backgrounds Obsidian, save what we have right away.
+		this.registerDomEvent(document, "visibilitychange", () => {
+			this.session?.handleVisibility(document.visibilityState === "visible");
+		});
+		this.registerDomEvent(window, "pagehide", () => this.session?.handleVisibility(false));
+		this.registerDomEvent(window, "blur", () => this.session?.saveProgress());
+
+		this.app.workspace.onLayoutReady(() => void this.recoverOrphans());
 	}
 
-	onunload() {
-		this.cleanupOverlay();
-		if (this.timerInterval) window.clearInterval(this.timerInterval);
-		this.timerInterval = null;
-		this.overlayEl?.remove();
-		this.overlayEl = null;
-	}
-
-	wakeLock: WakeLockSentinel | null = null;
-
-	async requestWakeLock() {
-		try {
-			if (navigator.wakeLock) {
-				this.wakeLock = await navigator.wakeLock.request("screen");
-			}
-		} catch (e) { console.error(e) }
-	}
-
-	async releaseWakeLock() {
-		try {
-			await this.wakeLock?.release();
-			this.wakeLock = null;
-		} catch (e) { console.error(e) }
-	}
-
-	initWaveform(stream: MediaStream, canvas: HTMLCanvasElement) {
-		const audioCtx = new AudioContext();
-		const analyser = audioCtx.createAnalyser();
-		analyser.fftSize = 256;
-
-		const source = audioCtx.createMediaStreamSource(stream);
-		source.connect(analyser);
-
-		const buffer = new Uint8Array(analyser.frequencyBinCount);
-		const ctx = canvas.getContext("2d")!;
-
-		const draw = () => {
-			if (!this.recorder) return;
-			requestAnimationFrame(draw);
-
-			// Freeze canvas updates if paused
-			if (this.recorder.state === "paused") return;
-
-			analyser.getByteTimeDomainData(buffer);
-
-			ctx.clearRect(0, 0, canvas.width, canvas.height);
-			ctx.beginPath();
-			buffer.forEach((v, i) => {
-				const x = (i / buffer.length) * canvas.width;
-				const y = (v / 255) * canvas.height;
-				if (i === 0) ctx.moveTo(x, y)
-				else ctx.lineTo(x, y);
-			});
-			ctx.strokeStyle = "red";
-			ctx.stroke();
-		};
-
-		draw();
-	}
-
-	togglePause() {
-		if (!this.recorder) return;
-
-		if (this.recorder.state === "recording") {
-			this.recorder.pause();
-			this.pauseStartTime = Date.now();
-		} else if (this.recorder.state === "paused") {
-			this.recorder.resume();
-			if (this.pauseStartTime) {
-				this.totalPausedTime += Date.now() - this.pauseStartTime;
-				this.pauseStartTime = null;
-			}
+	onunload(): void {
+		const session = this.session;
+		if (session) {
+			// Best effort; anything not saved is recovered on next load.
+			void session.stop().then((r) => this.saveResult(r, false)).catch((e) => console.error(e));
 		}
+		this.teardownUi();
 	}
 
-	async startRecording() {
-		// Close mobile keyboard if open
-		(document.activeElement as HTMLElement | null)?.blur();
+	async toggleRecording(): Promise<void> {
+		if (this.session) await this.stopRecording();
+		else await this.startRecording();
+	}
 
-		if (this.recorder) {
+	async startRecording(): Promise<void> {
+		if (this.session || this.starting) {
 			new Notice("Already recording");
 			return;
 		}
+		// Close the on-screen keyboard so it doesn't cover the recorder.
+		(document.activeElement as HTMLElement | null)?.blur();
 
-		let stream: MediaStream;
+		this.starting = true;
 		try {
-			stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-		} catch {
-			new Notice("Microphone permission denied or unavailable");
+			const session = await RecordingSession.start({
+				adapter: this.app.vault.adapter,
+				recoveryDir: this.recoveryDir,
+				format: this.settings.format,
+				quality: this.settings.quality,
+				keepAwake: this.settings.keepAwake,
+			});
+			this.session = session;
+			this.overlay = new RecorderOverlay(session, {
+				onTogglePause: () => session.togglePause(),
+				onStop: () => void this.stopRecording(),
+				onDiscard: () => void this.discardRecording(),
+			});
+			session.onChange = () => this.overlay?.update();
+			session.onInterrupted = (reason) => {
+				new Notice(`${reason}. Saving what was recorded.`, 8000);
+				void this.stopRecording();
+			};
+			this.ribbonEl?.addClass("vm-ribbon-recording");
+		} catch (e) {
+			console.error("Voice memos: could not start recording", e);
+			const name = e instanceof DOMException ? e.name : "";
+			if (name === "NotAllowedError" || name === "SecurityError") {
+				new Notice(Platform.isIosApp
+					? "Microphone access was denied. Allow it in iOS Settings → Obsidian → Microphone."
+					: "Microphone access was denied.");
+			} else if (name === "NotFoundError") {
+				new Notice("No microphone found.");
+			} else {
+				new Notice(`Couldn't start recording: ${e instanceof Error ? e.message : String(e)}`);
+			}
+		} finally {
+			this.starting = false;
+		}
+	}
+
+	async stopRecording(): Promise<void> {
+		const session = this.session;
+		if (!session || session.state === "stopping" || session.state === "stopped") return;
+		// Capture the note being edited before anything else gets opened.
+		const target = currentInsertTarget(this.app);
+
+		let result: RecordingResult;
+		try {
+			result = await session.stop();
+		} catch (e) {
+			console.error("Voice memos: stop failed", e);
+			new Notice("Something went wrong while stopping. The recording will be recovered on next launch.", 10000);
+			this.finishSession();
 			return;
 		}
+		this.finishSession();
 
-		this.recorder = new MediaRecorder(stream, {
-			mimeType: "audio/webm"
-		});
-		this.chunks = [];
-		this.startTime = Date.now();
-		this.totalPausedTime = 0;   // Reset paused time
-		this.pauseStartTime = null; // Reset pause tracker
+		const file = await this.saveResult(result, true);
+		if (!file) return;
 
-		// Prevent device sleep while recording
-		this.requestWakeLock().catch((e) => console.error(e));
-
-		this.recorder.ondataavailable = (e) => {
-			if (e.data.size > 0) this.chunks.push(e.data);
-		};
-
-		this.recorder.onstop = async () => {
-			this.releaseWakeLock().catch((e) => console.error(e));
-			const blob = new Blob(this.chunks, { type: this.recorder?.mimeType });
-			const file = await this.saveRecording(blob);
-			if (this.settings.showDialog) {
-				this.showPostRecordDialog(file);
-			}
-			if (this.settings.autoCopy) {
-				const link = this.app.fileManager.generateMarkdownLink(
-					file,
-					""
-				);
-				await navigator.clipboard.writeText(link);
-				new Notice("Link copied");
-			}
-			if (this.settings.autoOpen) {
-				this.app.workspace.getLeaf(false).openFile(file).catch((e) => console.error(e));
-			}
-			stream.getTracks().forEach((t) => t.stop());
-		};
-
-		this.recorder.start();
-		this.showOverlay(stream);
+		const s = this.settings;
+		let inserted = false;
+		if (s.autoInsert && target) inserted = insertEmbed(this.app, file, target);
+		if (s.autoCopy) await copyLink(this.app, file, target?.sourcePath);
+		if (s.showDialog) {
+			new VoiceMemoResultModal(this.app, file, result.durationMs, inserted ? null : target).open();
+		} else if (!s.autoCopy) {
+			new Notice(inserted
+				? `Voice memo saved and inserted (${formatDuration(result.durationMs)})`
+				: `Voice memo saved (${formatDuration(result.durationMs)})`);
+		}
+		// Open in a new tab when we just embedded it, so the note stays put.
+		if (s.autoOpen) await openFile(this.app, file, inserted).catch((e) => console.error(e));
 	}
 
-	async stopRecording() {
-		if (!this.recorder) return;
-
-		this.recorder.stop();
-		this.recorder = null;
-		this.cleanupOverlay();
+	/** Save a finished recording to the vault, then remove its recovery copy. */
+	private async saveResult(result: RecordingResult, notify: boolean) {
+		if (result.data.byteLength === 0) {
+			await result.cleanup().catch(() => {});
+			if (notify) new Notice("Nothing was recorded.");
+			return null;
+		}
+		try {
+			const file = await saveAudio(
+				this.app, this.settings.directory, this.settings.name,
+				result.startedAt, result.extension, result.data,
+			);
+			await result.cleanup().catch((e) => console.error(e));
+			return file;
+		} catch (e) {
+			console.error("Voice memos: save failed", e);
+			if (notify) new Notice("Couldn't save the voice memo. It will be recovered the next time Obsidian starts.", 10000);
+			return null;
+		}
 	}
 
-	showOverlay(stream: MediaStream) {
-		this.overlayEl = document.createElement("div");
-		this.overlayEl.addClass("voice-memo-overlay");
-
-		const status = document.createElement("div");
-		status.setText(document.body.hasClass("is-mobile") ? "●" : "● Recording");
-		status.addClass("recording-indicator");
-
-		const timer = document.createElement("div");
-		timer.addClass("recording-timer");
-
-		const canvas = document.createElement("canvas");
-		canvas.width = 120;
-		canvas.height = 30;
-
-		// Pause button creation and click logic
-		const pauseBtn = document.createElement("button");
-		pauseBtn.addClass("recording-pause");
-		pauseBtn.setText("Pause");
-		pauseBtn.onclick = () => {
-			this.togglePause();
-
-			// Update UI based on the new state
-			if (this.recorder?.state === "paused") {
-				pauseBtn.setText("Resume");
-				status.setText(document.body.hasClass("is-mobile") ? "⏸" : "⏸ Paused");
-				status.removeClass("recording-indicator");
-				status.addClass("paused-indicator"); // Add this to your CSS!
-			} else {
-				pauseBtn.setText("Pause");
-				status.setText(document.body.hasClass("is-mobile") ? "●" : "● Recording");
-				status.removeClass("paused-indicator");
-				status.addClass("recording-indicator");
-			}
-		};
-
-		const stopBtn = document.createElement("button");
-		stopBtn.addClass("recording-stop");
-		stopBtn.setText("Stop");
-		stopBtn.onclick = () => this.stopRecording();
-
-		// MODIFIED: Append the pauseBtn alongside the others
-		this.overlayEl.append(status, timer, canvas, pauseBtn, stopBtn);
-		this.initWaveform(stream, canvas);
-		document.body.appendChild(this.overlayEl);
-
-		// MODIFIED: Timer math to account for paused time
-		this.timerInterval = window.setInterval(() => {
-			const now = Date.now();
-			let activeTime = now - this.startTime - this.totalPausedTime;
-
-			// If currently paused, subtract the ongoing paused duration
-			if (this.pauseStartTime !== null) {
-				activeTime -= (now - this.pauseStartTime);
-			}
-
-			const elapsed = Math.floor(activeTime / 1000);
-			const mm = String(Math.floor(elapsed / 60)).padStart(2, "0");
-			const ss = String(elapsed % 60).padStart(2, "0");
-			timer.setText(`${mm}:${ss}`);
-		}, 500);
+	async discardRecording(): Promise<void> {
+		const session = this.session;
+		if (!session) return;
+		this.finishSession();
+		await session.cancel().catch((e) => console.error(e));
+		new Notice("Recording discarded");
 	}
 
-	cleanupOverlay() {
-		if (this.timerInterval) window.clearInterval(this.timerInterval);
-		this.timerInterval = null;
-		this.overlayEl?.remove();
-		this.overlayEl = null;
+	private finishSession(): void {
+		this.session = null;
+		this.teardownUi();
 	}
 
-	async saveRecording(blob: Blob): Promise<TFile> {
-		const rn = DateTime.now();
-		const baseDir = this.settings.directory.split("/").map((segment) => {
+	private teardownUi(): void {
+		this.overlay?.destroy();
+		this.overlay = null;
+		this.ribbonEl?.removeClass("vm-ribbon-recording");
+	}
+
+	/** Save recordings left behind when Obsidian was closed or killed mid-recording. */
+	private async recoverOrphans(): Promise<void> {
+		const adapter = this.app.vault.adapter;
+		let orphans;
+		try {
+			orphans = await findOrphanSessions(adapter, this.recoveryDir);
+		} catch (e) {
+			console.error("Voice memos: recovery scan failed", e);
+			return;
+		}
+		for (const orphan of orphans) {
+			if (this.session) break; // Never touch the folder of a live recording.
 			try {
-				return rn.toFormat(segment);
-			} catch {
-				return segment;
+				const data = await readSession(adapter, orphan.dir);
+				if (data.byteLength === 0) {
+					await removeSession(adapter, orphan.dir);
+					continue;
+				}
+				const meta = orphan.meta;
+				const startedAt = meta ? DateTime.fromISO(meta.startedAt) : DateTime.now();
+				const file = await saveAudio(
+					this.app, this.settings.directory, this.settings.name,
+					startedAt.isValid ? startedAt : DateTime.now(),
+					meta?.extension || extensionForMimeType(meta?.mimeType ?? ""),
+					data,
+				);
+				await removeSession(adapter, orphan.dir);
+				new Notice(`Recovered an unsaved voice memo: ${file.path}`, 10000);
+			} catch (e) {
+				console.error("Voice memos: could not recover", orphan.dir, e);
 			}
-		}).join("/");
-
-		const name = rn.toFormat(this.settings.name);
-
-		const path = `${baseDir}/${name}.webm`;
-
-		await this.app.vault.createFolder(baseDir).catch((e) => console.error(e));
-
-		const arrayBuffer = await blob.arrayBuffer();
-		return await this.app.vault.createBinary(path, arrayBuffer);
+		}
 	}
 
-	showPostRecordDialog(file: TFile) {
-		new VoiceMemoResultModal(this.app, file).open();
+	async loadSettings(): Promise<void> {
+		this.settings = Object.assign({}, DEFAULT_SETTINGS, (await this.loadData()) as Partial<VoiceMemoSettings>);
 	}
 
-	async loadSettings() {
-		this.settings = Object.assign({}, DEFAULT_SETTINGS, await this.loadData() as VoiceMemoSettings);
-	}
-
-	async saveSettings() {
+	async saveSettings(): Promise<void> {
 		await this.saveData(this.settings);
 	}
 }
-
